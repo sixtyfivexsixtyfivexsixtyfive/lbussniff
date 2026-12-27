@@ -128,6 +128,8 @@ def find_port(explicit=None):
         sys.exit("Not sure which one is the CANable: " + ", ".join(hits or others) + "\nAdd --port and the right name.")
     if sys.platform == "darwin":
         usb = subprocess.run(["ioreg", "-p", "IOUSB", "-l", "-w0"], capture_output=True, text=True).stdout
+        if "DFU in FS Mode" in usb:
+            sys.exit("The CANable is in BOOT mode (only its red light is on).\nUnplug it, wait a few seconds and plug it in again. A quick replug starts BOOT mode on some boards.")
         if re.search(r'"idVendor" = 7504\b', usb) and re.search(r'"idProduct" = 24687\b', usb):
             sys.exit("CANable found, but with the candleLight firmware, which a Mac cannot use as a serial port.\nThis script needs the slcan firmware on the CANable.")
     sys.exit("No CANable found. Is it plugged in?")

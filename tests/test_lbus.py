@@ -132,6 +132,15 @@ f, out, rc = session("S6", ["speed"], kind="liar")
 check("adapter that does not confirm silent mode: closed at once", rc == 1 and "closed again" in out and f.cmds.count("O") == 1 and f.cmds[-1] == "C")
 f, out, rc = session("S6", ["check"])
 check("firmware 2.5 accepted, its serial number not shown", rc == 0 and "Ready to listen" in out and "Multiboard" in out and "SECRET" not in out, out)
+from serial.tools import list_ports
+keep = sys.platform, list_ports.comports, subprocess.run
+sys.platform, list_ports.comports = "darwin", lambda: []
+for usb, want in (('"USB Product Name" = "DFU in FS Mode"', "BOOT mode"), ('"USB Product Name" = "Keyboard"', "No CANable found")):
+    subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout=usb)
+    try: lbus.find_port(); said = ""
+    except SystemExit as e: said = str(e)
+    check(f"no port: says '{want}'", want in said, said[:60])
+sys.platform, list_ports.comports, subprocess.run = keep
 a = lbus.Adapter.__new__(lbus.Adapter)
 for c in ("t1230", "T000000010", "r1230", "M0", "O1", "L", "A1"):
     try: a._send(c); ok = False

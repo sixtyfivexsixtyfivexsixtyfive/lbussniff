@@ -7,7 +7,7 @@ opens the bus, the adapter has to report that it's in silent mode. If it doesn't
 
 Recordings that people share go in the `recordings/` folder.
 
-**Status:** tested with simulated traffic only. It hasn't been run on a real camera yet.
+**Status:** tested with simulated traffic, and with a real adapter that had nothing connected. It hasn't been run on a real camera yet.
 
 ## What you need
 
@@ -29,6 +29,10 @@ This script recognises that firmware and refuses to open the bus with it. It acc
 Its project page has the files for each board, an updater and a manual.
 
 After the change, run `python3 lbus.py check` before you connect a camera.
+
+Tried on a **Makerbase MKS CANable V2.0 Pro** with the file `Slcan2.5 - Multiboard - STM32G431.dfu`: it reports silent mode after each
+silent open, and doesn't after a normal one. This board starts in BOOT mode (only the red light on) when USB power is cut for just a
+moment. That's a way into BOOT mode without opening the case, and also a trap: to start normally, unplug it and wait a few seconds.
 
 ## Wiring
 
