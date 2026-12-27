@@ -7,14 +7,15 @@
   python3 lbus.py find logs/NAME.csv    which bit follows the record state
   python3 lbus.py record                save EVERYTHING on the bus, with a guided list of things to do
   python3 lbus.py report logs/FOLDER    what is on the bus, and what each step changed (record runs it too)
+  python3 lbus.py upload logs/FOLDER    put a recording on GitHub for everyone (record offers it too)
 
 It never sends anything to the bus. Adapter._send refuses every command that is not in ALLOWED, and the
 adapter is put in its silent mode (M1) before each open. Needs pyserial. Log times are milliseconds.
 """
-import argparse, collections, csv, glob, json, math, os, re, struct, subprocess, sys, threading, time
+import argparse, base64, collections, csv, glob, gzip, itertools, json, math, os, re, struct, subprocess, sys, threading, time
 
-SPEEDS = {1000000: "S8", 500000: "S6", 250000: "S5", 125000: "S4", 750000: "S7", 100000: "S3", 50000: "S2", 20000: "S1", 10000: "S0"}
-ALLOWED = {"C", "O", "V", "M1"} | set(SPEEDS.values())
+SPEEDS = {1000000: "S8", 500000: "S6", 250000: "S5", 125000: "S4", 800000: "S7", 100000: "S3", 50000: "S2", 20000: "S1", 10000: "S0"}
+ALLOWED = {"C", "O", "V", "M1", "MD"} | set(SPEEDS.values())
 CANABLE_IDS = {(0x16D0, 0x117E), (0xAD50, 0x60C4)}
 FRAME = re.compile(rb"^(?:t([0-9A-Fa-f]{3})|T([0-9A-Fa-f]{8}))([0-8])((?:[0-9A-Fa-f]{2})*)$")
 GUARD_MS = 1500
@@ -29,12 +30,23 @@ def parse(line):
 
 
 # ------------------------------------------------------------------------------- adapter
+NOT_SILENT = """STOPPED, nothing was opened: this CANable cannot listen silently.
+Its firmware accepts the silent setting but then ignores it. It would answer messages on the camera's
+bus and, at a wrong speed, disturb them. Do not connect it to a camera with this firmware.
+It needs the "CANable 2.5" slcan firmware. How to change it: see "Firmware" in README.md"""
+
+
+class NotSilent(Exception):
+    pass
+
+
 class Adapter:
     def __init__(self, port):
         import serial
         self.s = serial.Serial(port, 115200, timeout=0.05)
         self.buf = b""
         self.bad = 0
+        self.can_be_silent = False
         self.s.write(b"\r")
         self._send("C")
 
@@ -50,21 +62,39 @@ class Adapter:
         self.s.reset_input_buffer()
         self._send("V")
         time.sleep(0.2)
-        return self.s.read(200).decode("ascii", "replace").strip()
+        v = self.s.read(400).decode("ascii", "replace").strip()
+        self.can_be_silent = v.startswith("+Board:") and "Slcan:" in v
+        return re.sub(r"\s*Serial:.*", "", v).lstrip("+").replace("\t", ", ")      # without the adapter's own serial number
 
     def open(self, speed):
+        """Opens the bus silently: no acknowledge, no error flags, nothing sent. Closes it at once if the adapter does not confirm that."""
+        if not self.can_be_silent:               # canable-fw and canable2 switch back to normal mode when they open
+            raise NotSilent(NOT_SILENT)
         self._send("C")
         self._send(SPEEDS[speed])
-        self._send("M1")            # silent: no acknowledge, no error flags, nothing on the bus
+        self._send("M1")                         # silent
+        self._send("MD")                         # report the mode that is really used
         self.s.reset_input_buffer()
         self.buf = b""
         self._send("O")
+        early, mode, end = [], None, time.monotonic() + 1
+        while mode is None and time.monotonic() < end:
+            for l in self.lines():
+                if l.startswith(b">Operation Mode:"):
+                    mode = l
+                else:
+                    early.append(l)              # messages that came along with the answer are kept
+        if mode == b">Operation Mode: Monitoring":
+            self.buf = b"".join(e + b"\r" for e in early) + self.buf
+            return
+        self._send("C")
+        raise NotSilent(NOT_SILENT.replace("nothing was opened", "the bus was closed again at once"))
 
     def lines(self):
         """Whole lines of text that arrived since the last call."""
         self.buf += self.s.read(max(1, self.s.in_waiting))
         *lines, self.buf = self.buf.split(b"\r")
-        return [l for l in (l.strip(b"\n\x07\x00") for l in lines) if l]
+        return [l for l in (l.strip(b"\n\x07\x00") for l in lines) if l and not l.startswith(b">Nominal")]
 
     def frames(self):
         """Data messages that arrived since the last call."""
@@ -469,10 +499,22 @@ def record(ad, speed, folder, about, inp=sys.stdin, say=print, steps=STEPS):
 
 
 # ------------------------------------------------------------------------------- report
+def raw_files(folder):
+    """raw.log as it was recorded, or the packed files of an uploaded recording."""
+    p = os.path.join(folder, "raw.log")
+    return [p] if os.path.exists(p) else sorted(glob.glob(os.path.join(glob.escape(folder), "raw*.log.gz")))
+
+
+def raw_lines(folder):
+    for p in raw_files(folder):
+        with (gzip.open(p, "rt") if p.endswith(".gz") else open(p)) as f:
+            yield from f
+
+
 def load_folder(folder):
     """-> messages [(ms, id, data)], requests Counter, steps [(name, from, to)], values {step: [(ms, text)]}, marks, end"""
     msgs, asks, t0 = [], collections.Counter(), None
-    for l in open(os.path.join(folder, "raw.log")):
+    for l in raw_lines(folder):
         try:
             t, _, f = l.split()
             i, d = f.split("#")
@@ -674,10 +716,142 @@ def full_report(folder, guard=GUARD_MS, say=print):
     return lines
 
 
+# ------------------------------------------------------------------------------- upload
+REPO = "sixtyfivexsixtyfivexsixtyfive/lbussniff"
+PART = 1000000                                   # messages per uploaded file, since GitHub refuses files that are too large
+
+
+class UploadError(Exception):
+    pass
+
+
+def gh(method, path, body=None):
+    """One call to GitHub through its own program, which holds the login. This script never sees a password or token."""
+    cmd = ["gh", "api", "--method", method, path] + (["--input", "-"] if body is not None else [])
+    try:
+        r = subprocess.run(cmd, input=json.dumps(body).encode() if body is not None else b"", capture_output=True, timeout=600)
+    except FileNotFoundError:
+        raise UploadError("GitHub's program 'gh' is missing. Install it from https://cli.github.com, then run: gh auth login")
+    except subprocess.TimeoutExpired:
+        raise UploadError("GitHub did not answer in time")
+    if r.returncode:
+        raise UploadError(r.stderr.decode("utf-8", "replace").strip() or f"gh stopped with code {r.returncode}")
+    return json.loads(r.stdout) if r.stdout.strip() else None
+
+
+def page(name, info, report):
+    """The page that GitHub shows for a recording."""
+    clean = lambda x: re.sub(r"\s+", " ", str(x)).replace("|", "/").replace("<", "&lt;") or "-"
+    rows = [("Camera", "camera"), ("Camera software", "software"), ("Lens", "lens"), ("Connected devices", "devices"), ("Bus speed", "bus_speed"),
+            ("Recorded", "started"), ("Messages", "messages"), ("Steps done", "steps_done"), ("Steps left out", "steps_skipped")]
+    val = lambda v: ", ".join(map(str, v)) if isinstance(v, list) else v
+    return (f"# {name}\n\n| | |\n|---|---|\n" + "".join(f"| {t} | {clean(val(info.get(k, '')))} |\n" for t, k in rows) +
+            f"\nRead it again with `python3 lbus.py report recordings/{name}`. The packed raw log is in Linux candump format.\n\n"
+            "````\n" + report.replace("````", "") + "\n````\n")
+
+
+def pack(folder, name):
+    """The files as they are uploaded: name -> content"""
+    read = lambda n: open(os.path.join(folder, n), "rb").read() if os.path.exists(os.path.join(folder, n)) else b""
+    info = json.loads(read("session.json") or b"{}")
+    info.pop("uploaded", None)
+    out = {n: c for n in ("notes.csv", "report.txt", "broken.txt") if (c := read(n))}
+    out["session.json"] = json.dumps(info, indent=1).encode()
+    out["README.md"] = page(name, info, read("report.txt").decode("utf-8", "replace")).encode()
+    whole = (l for l in raw_lines(folder) if l.endswith("\n"))       # a last line cut off by a crash stays out
+    parts = []
+    while chunk := list(itertools.islice(whole, PART)):
+        parts.append(gzip.compress("".join(chunk).encode(), 6, mtime=0))
+    for k, c in enumerate(parts, 1):
+        out["raw.log.gz" if len(parts) == 1 else f"raw-{k:03}.log.gz"] = c
+    return out, info, bool(parts)
+
+
+def commit(repo, branch, files, message, me, new_branch=None):
+    """All files in one commit on top of the branch."""
+    blobs = [{"path": p, "mode": "100644", "type": "blob",
+              "sha": gh("POST", f"repos/{repo}/git/blobs", {"content": base64.b64encode(c).decode(), "encoding": "base64"})["sha"]} for p, c in files.items()]
+    who = {"name": me["login"], "email": f"{me['id']}+{me['login']}@users.noreply.github.com"}       # not the real address
+    for again in (True, True, False):
+        head = gh("GET", f"repos/{repo}/git/ref/heads/{branch}")["object"]["sha"]
+        base = gh("GET", f"repos/{repo}/git/commits/{head}")["tree"]["sha"]
+        tree = gh("POST", f"repos/{repo}/git/trees", {"base_tree": base, "tree": blobs})["sha"]
+        sha = gh("POST", f"repos/{repo}/git/commits", {"message": message, "tree": tree, "parents": [head], "author": who})["sha"]
+        try:
+            if new_branch:
+                gh("POST", f"repos/{repo}/git/refs", {"ref": f"refs/heads/{new_branch}", "sha": sha})
+            else:
+                gh("PATCH", f"repos/{repo}/git/refs/heads/{branch}", {"sha": sha, "force": False})
+            return sha
+        except UploadError as e:                 # somebody else's upload came in between: put ours on top of it
+            if new_branch or not again or "fast forward" not in str(e).lower():
+                raise
+
+
+def upload(folder, repo=REPO, branch="main", inp=sys.stdin, say=print):
+    """Shows what would become public, asks, and uploads. Returns the address, or None if nothing was uploaded."""
+    folder = os.path.normpath(folder)
+    name = re.sub(r"[^A-Za-z0-9_-]+", "-", os.path.basename(os.path.abspath(folder))).strip("-")
+    files, info, any_data = pack(folder, name)
+    if not any_data:
+        say("There are no messages in this recording, so there is nothing to upload.")
+        return None
+    report = files.get("report.txt", b"").decode("utf-8", "replace")
+    words = report.split("READABLE TEXT\n", 1)[1].split("\n\n")[0].rstrip() if "READABLE TEXT\n" in report else "  none found"
+    typed = [r["text"] for r in csv.DictReader(files.get("notes.csv", b"").decode("utf-8", "replace").splitlines()) if r.get("text")]
+    say(f"\nUPLOAD TO GITHUB? Everyone will be able to see and use this: https://github.com/{repo}\n"
+        f"  Camera: {info.get('camera') or '-'}, software {info.get('software') or '-'}\n  Lens: {info.get('lens') or '-'}\n  Devices: {info.get('devices') or '-'}\n"
+        f"  {info.get('messages', '?')} messages, {sum(map(len, files.values())) / 1e6:.1f} MB\n"
+        f"  Everything you typed: {', '.join(typed) or 'nothing'}\n  Text found in the data:\n{words}\n"
+        "  Serial numbers of the camera, lens and motors can be in the data too.\n"
+        "y = upload, Enter = keep it on this computer")
+    if inp.readline().strip().lower() not in ("y", "yes"):
+        say(f"Not uploaded. To do it later: python3 lbus.py upload {folder}")
+        return None
+    try:
+        me, there = gh("GET", "user"), gh("GET", f"repos/{repo}")
+        try:
+            gh("GET", f"repos/{repo}/contents/recordings/{name}?ref={branch}")
+            say("This recording is already on GitHub.")
+            return None
+        except UploadError as e:
+            if "404" not in str(e):
+                raise
+        files = {f"recordings/{name}/{n}": c for n, c in files.items()}
+        title = f"Add recording {name}"
+        say("Uploading ...")
+        if (there.get("permissions") or {}).get("push"):
+            commit(repo, branch, files, title, me)
+            url = f"https://github.com/{repo}/tree/{branch}/recordings/{name}"
+            say(f"Uploaded: {url}")
+        else:                                    # not the owner: send it from an own copy, as a request to the owner
+            fork = gh("POST", f"repos/{repo}/forks", {"default_branch_only": True})["full_name"]
+            for k in range(30):
+                try:
+                    gh("GET", f"repos/{fork}/git/ref/heads/{branch}")
+                    break
+                except UploadError:
+                    if k == 29:
+                        raise
+                    time.sleep(2)
+            gh("POST", f"repos/{fork}/merge-upstream", {"branch": branch})
+            commit(fork, branch, files, title, me, new_branch=f"recording-{name}")
+            url = gh("POST", f"repos/{repo}/pulls", {"title": title, "head": f"{me['login']}:recording-{name}", "base": branch,
+                     "body": "A recording made with `lbus.py record`."})["html_url"]
+            say(f"Sent. The owner of the repository still has to accept it: {url}")
+    except UploadError as e:
+        say(f"NOT uploaded: {e}\nThe recording is safe in {folder}. Try again with: python3 lbus.py upload {folder}")
+        return None
+    path = os.path.join(folder, "session.json")
+    if os.path.exists(path):
+        json.dump(dict(json.load(open(path)), uploaded=url), open(path, "w"), indent=1)
+    return url
+
+
 # ------------------------------------------------------------------------------- command line
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("what", choices=["check", "speed", "listen", "find", "record", "report"])
+    p.add_argument("what", choices=["check", "speed", "listen", "find", "record", "report", "upload"])
     p.add_argument("log", nargs="?")
     p.add_argument("--port")
     p.add_argument("--speed", type=int, choices=sorted(SPEEDS))
@@ -691,10 +865,14 @@ def main():
             sys.exit("No log yet. Run: python3 lbus.py listen")
         report(path, a.guard)
         return
-    if a.what == "report":
+    if a.what in ("report", "upload"):
         folder = a.log or max((os.path.dirname(p) for p in glob.glob(os.path.join(here, "logs", "*", "raw.log"))), key=os.path.getmtime, default=None)
         if not folder:
             sys.exit("Nothing recorded yet. Run: python3 lbus.py record")
+        if not raw_files(folder):
+            sys.exit(f"There is no recording in {folder}")
+        if a.what == "upload":
+            sys.exit(0 if upload(folder) else 1)
         full_report(folder, a.guard)
         return
     port = find_port(a.port)
@@ -704,8 +882,10 @@ def main():
         print(f"Adapter on {port}: {v or 'no version answer'}")
         if not v:
             sys.exit("It did not answer like a CANable, so nothing was opened.")
+        if not ad.can_be_silent:
+            sys.exit(NOT_SILENT)
         if a.what == "check":
-            print("Ready to listen.")
+            print("Ready to listen. This firmware can be silent, and every start checks that it is.")
             return
         speed = a.speed or scan(ad, a.dwell)
         if not speed:
@@ -722,10 +902,13 @@ def main():
             if record(ad, speed, folder, about):
                 print()
                 full_report(folder, a.guard)
+                upload(folder)
         if a.what == "listen":
             path = a.log or os.path.join(here, "logs", time.strftime("lbus-%Y%m%d-%H%M%S.csv"))
             if listen(ad, speed, path):
                 report(path, a.guard)
+    except NotSilent as e:
+        sys.exit(str(e))
     except KeyboardInterrupt:
         print("\nStopped.")
     finally:

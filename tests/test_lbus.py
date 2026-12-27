@@ -65,10 +65,11 @@ check("whole lines read", lbus.parse(b"t1232AABB") == (0x123, False, b"\xaa\xbb"
 
 
 class FakeCanable(threading.Thread):
-    """Behaves like the canable-fw text protocol: no answers except to V; hears whole messages at one speed only."""
-    def __init__(self, speed):
+    """Behaves like the CANable 2.5 slcan firmware; hears whole messages at one speed only.
+    kind "old": the firmware that drops the silent setting on opening. kind "liar": says it is new, but opens in normal mode."""
+    def __init__(self, speed, kind="new"):
         super().__init__(daemon=True); self.m, self.sl = pty.openpty(); tty.setraw(self.m); tty.setraw(self.sl)
-        os.set_blocking(self.m, False); self.port = os.ttyname(self.sl); self.speed = speed
+        os.set_blocking(self.m, False); self.port = os.ttyname(self.sl); self.speed = speed; self.kind = kind; self.debug = False
         self.cmds, self.open_, self.silent, self.s, self.loud = [], False, False, None, False; self.rec = False; self.go = True
     def run(self):
         buf, rnd, t0 = b"", random.Random(3), time.monotonic()
@@ -80,11 +81,19 @@ class FakeCanable(threading.Thread):
                 c = l.decode("ascii", "replace")
                 if not c: continue
                 self.cmds.append(c)
-                if c == "C": self.open_ = False; self.silent = False
+                if c == "C": self.open_ = False; self.silent = self.debug = False; continue
                 elif c[0] == "S": self.s = c
                 elif c == "M1": self.silent = not self.open_
-                elif c == "O": self.open_ = True; self.loud |= not self.silent
-                elif c == "V": os.write(self.m, b"fake-1 github.com/normaldotcom/canable-fw.git\r")
+                elif c == "MD": self.debug = True
+                elif c == "O":
+                    if self.kind != "new": self.silent = False
+                    self.open_ = True; self.loud |= not self.silent
+                elif c == "V":
+                    os.write(self.m, b"16e7497-dirty github.com/normaldotcom/canable2.git\r" if self.kind == "old" else
+                             b"+Board: Multiboard\tMCU: STM32G431\tDevID: 1128\tFirmware: 2491680\tSlcan: 101\tClock: 160\tChannels: 1\tQuartz: No\tLimits: 512,256,128,128,32,32,16,16\tHAL: 1.2.5\tSerial: 20SECRET47\r"); continue
+                if self.kind != "old": os.write(self.m, b"\r")
+                if c == "O" and self.debug and self.kind != "old":
+                    os.write(self.m, (b">Operation Mode: Monitoring\r" if self.silent else b"") + b">Nominal: 500k baud, 87.5%\r")
             if self.open_ and self.s == self.speed:
                 for i, d in traffic((time.monotonic() - t0) * 1000, self.rec, rnd, "mux"):
                     try: os.write(self.m, f"t{i}{len(d)}{d.hex().upper()}\r".encode())
@@ -92,8 +101,8 @@ class FakeCanable(threading.Thread):
             time.sleep(0.005)
 
 
-def session(speed, args, keys=()):
-    fake = FakeCanable(speed); fake.start()
+def session(speed, args, keys=(), kind="new"):
+    fake = FakeCanable(speed, kind); fake.start()
     p = subprocess.Popen([sys.executable, TOOL, *args, "--port", fake.port, "--dwell", "0.3"], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     if keys:
@@ -116,6 +125,13 @@ check("  adapter closed at the end", f.cmds[-1] == "C")
 if fails: print(out)
 f, out, rc = session("none", ["speed"])
 check("quiet bus: says what to check", "Nothing heard" in out and rc == 1 and not f.loud)
+for what in ("check", "speed", "listen", "record"):
+    f, out, rc = session("S6", [what], kind="old")
+    check(f"firmware that ignores silent mode: '{what}' stops, bus never opened", rc == 1 and "cannot listen silently" in out and "O" not in f.cmds, out[-200:])
+f, out, rc = session("S6", ["speed"], kind="liar")
+check("adapter that does not confirm silent mode: closed at once", rc == 1 and "closed again" in out and f.cmds.count("O") == 1 and f.cmds[-1] == "C")
+f, out, rc = session("S6", ["check"])
+check("firmware 2.5 accepted, its serial number not shown", rc == 0 and "Ready to listen" in out and "Multiboard" in out and "SECRET" not in out, out)
 a = lbus.Adapter.__new__(lbus.Adapter)
 for c in ("t1230", "T000000010", "r1230", "M0", "O1", "L", "A1"):
     try: a._send(c); ok = False

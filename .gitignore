@@ -1,4 +1,4 @@
-# recordings can hold serial numbers and lens data: keep them out of a public repository
+# only recordings that somebody chose to upload belong in the repository (recordings/)
 logs/
 __pycache__/
 *.pyc

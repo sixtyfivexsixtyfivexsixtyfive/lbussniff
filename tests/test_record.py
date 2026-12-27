@@ -76,7 +76,7 @@ check("wrong typed values are not 'found'", lbus.look_up(lbus.load_folder(d)[0],
 class Fake(threading.Thread):
     def __init__(self):
         super().__init__(daemon=True); self.m, sl = pty.openpty(); tty.setraw(self.m); tty.setraw(sl); self.sl = sl
-        os.set_blocking(self.m, False); self.port = os.ttyname(sl); self.cmds, self.on, self.silent, self.loud, self.s = [], False, False, False, None
+        os.set_blocking(self.m, False); self.port = os.ttyname(sl); self.cmds, self.on, self.silent, self.loud, self.s, self.debug = [], False, False, False, None, False
         self.st = dict(rec=False, iso=800, shutter=172.8, focus=1.5); self.sent = 0; self.go = True
     def run(self):
         buf, c, r = b"", 0, random.Random(1)
@@ -86,11 +86,13 @@ class Fake(threading.Thread):
             *ls, buf = buf.split(b"\r")
             for l in filter(None, ls):
                 x = l.decode("ascii", "replace"); self.cmds.append(x)
-                if x == "C": self.on = self.silent = False
+                if x == "C": self.on = self.silent = self.debug = False; continue
                 elif x[0] == "S": self.s = x
                 elif x == "M1": self.silent = not self.on
+                elif x == "MD": self.debug = True
                 elif x == "O": self.on = True; self.loud |= not self.silent
-                elif x == "V": os.write(self.m, b"fake-1\r")
+                elif x == "V": os.write(self.m, b"+Board: Multiboard\tFirmware: 2491680\tSlcan: 101\tSerial: 20SECRET47\r"); continue
+                os.write(self.m, b"\r" + (b">Operation Mode: Monitoring\r>Nominal: 250k baud, 87.5%\r" if x == "O" and self.debug and self.silent else b""))
             if self.on and self.s == "S5":
                 out = bus(c, self.st, r) + (["t12"] if c == 50 else []); c += 1
                 try: os.write(self.m, "".join(x + "\r" for x in out).encode()); self.sent += len(out)
@@ -119,6 +121,7 @@ seq = [int(l.split("#")[1][:2], 16) for l in open(os.path.join(e, "raw.log")) if
 check("whole run: nothing lost", f.sent == got + J["broken_lines"] and all((b - a) % 256 == 1 for a, b in zip(seq, seq[1:])), f"sent {f.sent}, saved {got} + {J['broken_lines']} broken")
 check("  broken line kept in its own file", J["broken_lines"] == 1 and "t12" in open(os.path.join(e, "broken.txt")).read())
 check("  session facts saved", J["camera"] == "ALEXA Mini LF" and J["bus_speed"] == 250000 and J["steps_done"] == ["quiet", "takes", "lens", "iso"] and J["steps_skipped"][-1] == "shutter", str(J["steps_done"]))
+check("  adapter named without its serial number", "Multiboard" in J["adapter"] and "SECRET" not in json.dumps(J), J["adapter"])
 check("  report shows ISO and the record bit", "id 2B0, from byte 1, 4 bytes, high first" in out and "id 120, byte 1, bit 0: 1 = recording" in out)
 check("  only listening commands, silent before open", set(f.cmds) <= lbus.ALLOWED and not f.loud and f.cmds[-1] == "C")
 if fails: print(out[-3500:]); print(txt[:2500])
