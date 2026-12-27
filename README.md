@@ -43,6 +43,12 @@ moment. That's a way into BOOT mode without opening the case, and also a trap: t
 | 3 | +24 V | **Not connected. Insulate this wire.** |
 | 4 | CAN-H | CANH |
 
+![LBUS plug from the solder side and from the front, with each pin's connection to the CANable](images/lbus-plug.png)
+
+The drawing shows the **plug on the cable**. A socket on a camera or grip, seen from the front, looks like the solder side here. Pin
+positions are from the ARRI ALEXA 35 manual (SUP 6, page 140) and the LEMO B/K/T catalogue (page 25). The CANable is drawn as a
+Makerbase V2.0 Pro. On other boards, go by the printed names, because the order can differ.
+
 Camera → LBUS cable → grip → the grip's second LBUS socket → bare-wire cable → CANable → computer
 
 - Pin 3 is live 24 V when the camera is on. Check each wire with a meter before you connect anything. Wire colours aren't standard.
