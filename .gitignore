@@ -1,0 +1,5 @@
+# recordings can hold serial numbers and lens data: keep them out of a public repository
+logs/
+__pycache__/
+*.pyc
+.DS_Store
